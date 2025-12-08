@@ -24,7 +24,9 @@ class LongTermOBDEnv:
         self.rng = np.random.RandomState(seed)
 
         self.n_sat_bins = n_sat_bins
-        self.season_factors = np.array([1.0, 1.1, 0.9, 1.2])
+        self.season_factors = np.array([0.9, 1.3, 0.8, 1.4])
+        self.w_init = self.rng.normal(0, 0.1, size=self.d_base)
+        self.w_sens = self.rng.normal(0, 0.1, size=self.d_base)
 
         self.reset()
 
@@ -43,11 +45,15 @@ class LongTermOBDEnv:
 
     def reset(self):
         self.t = 0
-        self.satisfaction = self.sat_init
         self.season = 0
         self.idx = self._sample_index()
 
         context = self._get_augmented_context()
+
+        # context → scalar sensitivity (0~1)
+        sat0 = float(1 / (1 + np.exp(-(context @ self.w_init))))  # sigmoid
+        self.satisfaction = float(np.clip(sat0, 0.0, 1.0))
+
         state_id = self._encode_state()
         return context, state_id
 
@@ -80,18 +86,20 @@ class LongTermOBDEnv:
 
         # --- satisfaction dynamics ---
         new_sat = sat
+        context = self.X[self.idx]
+        user_sens = float(1 / (1 + np.exp(-(context @ self.w_sens))))  # 0~1
+
+        # aggressive 추천을 싫어하는 정도
         if is_aggressive:
-            # 공격적인 추천: sat 크게 깎음
             if reward == 1:
-                new_sat -= 0.10
+                new_sat -= 0.10 + 0.25 * user_sens
             else:
-                new_sat -= 0.15
+                new_sat -= 0.20 + 0.30 * user_sens
         else:
-            # gentle: reward 나면 sat 크게 증가, 아니면 소폭 감소
             if reward == 1:
-                new_sat += 0.15
+                new_sat += 0.20 + 0.25 * (1.0 - user_sens)
             else:
-                new_sat -= 0.02
+                new_sat -= 0.01 + 0.03 * user_sens
 
         self.satisfaction = float(np.clip(new_sat, 0.0, 1.0))
 

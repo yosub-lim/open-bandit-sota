@@ -137,16 +137,21 @@ def evaluate_policies(
     # --- Q-learning (ADP) 평가 ---
     print("\n[Eval] Q-learning (ADP)")
     all_cum = []
+
+    env0 = make_env(seed + 1000)
+    q_policy = TabularQLearning(
+        n_states=env0.num_states,
+        n_actions=env0.n_actions
+    )
+
     for ep in range(n_episodes):
         env = make_env(seed + 1000 + ep)
-        q_policy = TabularQLearning(
-            n_states=env.num_states,
-            n_actions=env.n_actions
-        )
         rewards = run_episode_qlearning(env, q_policy)
         T = len(rewards)
         cum_avg = np.cumsum(rewards) / (np.arange(T) + 1)
         all_cum.append(cum_avg)
+
+    print("Q shape:", q_policy.Q.shape)
 
     max_T = max(len(c) for c in all_cum)
     padded = np.zeros((n_episodes, max_T))
