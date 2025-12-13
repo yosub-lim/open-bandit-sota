@@ -42,19 +42,20 @@ class DiscountedLinUCB:
 
 
 class TabularQLearning:
-    def __init__(self, n_states, n_actions, gamma=0.95, alpha=0.1, epsilon=0.1):
+    def __init__(self, n_states, n_actions, gamma=0.95, alpha=0.1, epsilon=0.1, seed=42):
         self.n_states = n_states
         self.n_actions = n_actions
         self.gamma = gamma
         self.alpha = alpha
         self.epsilon = epsilon
+        self.rng = np.random.RandomState(seed)
 
         self.Q = np.zeros((n_states, n_actions), dtype=float)
         self.policy_name = f"Qlearning(gamma={gamma})"
 
     def select_action(self, state_id):
-        if np.random.rand() < self.epsilon:
-            return np.random.randint(self.n_actions)
+        if self.rng.rand() < self.epsilon:
+            return self.rng.randint(self.n_actions)
         else:
             return int(np.argmax(self.Q[state_id]))
 
