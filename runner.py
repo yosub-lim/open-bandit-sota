@@ -174,6 +174,6 @@ def evaluate_policies(
     plt.title("Online performance (OBD-based long-term + drift env)")
     plt.legend()
     plt.tight_layout()
-    plt.savefig("online_longterm_drift_policies_random.png")
+    plt.savefig("performance.png")
     plt.close()
-    print("[PLOT] Saved online_longterm_drift_policies.png")
+    print("[PLOT] performance.png")
