@@ -84,7 +84,7 @@ def evaluate_policies(
         feedback,
         horizon=2000,
         n_episodes=5,
-        seed=42
+        seed=20251212
 ):
     def make_env(run_seed):
         return LongTermOBDEnv(
@@ -99,11 +99,11 @@ def evaluate_policies(
 
     # bandit 계열 policy 빌더
     bandit_builders = {
-        "Random": lambda: Random(n_actions=n_actions, len_list=1),
-        "EpsGreedy": lambda: EpsilonGreedy(n_actions=n_actions, len_list=1, epsilon=0.1),
-        "BernoulliTS": lambda: BernoulliTS(n_actions=n_actions, len_list=1),
-        "LinUCB": lambda: LinUCB(dim=dim_aug, n_actions=n_actions, len_list=1),
-        "LinTS": lambda: LinTS(dim=dim_aug, n_actions=n_actions, len_list=1),
+        "Random": lambda: Random(n_actions=n_actions, len_list=1, random_state=seed),
+        "EpsGreedy": lambda: EpsilonGreedy(n_actions=n_actions, len_list=1, epsilon=0.1, random_state=seed),
+        "BernoulliTS": lambda: BernoulliTS(n_actions=n_actions, len_list=1, random_state=seed),
+        "LinUCB": lambda: LinUCB(dim=dim_aug, n_actions=n_actions, len_list=1, random_state=seed),
+        "LinTS": lambda: LinTS(dim=dim_aug, n_actions=n_actions, len_list=1, random_state=seed),
         "dLinUCB": lambda: DiscountedLinUCB(dim=dim_aug, n_actions=n_actions, len_list=1, alpha=1.0, gamma=0.99),
     }
 
@@ -138,14 +138,14 @@ def evaluate_policies(
     print("\n[Eval] Q-learning (ADP)")
     all_cum = []
 
-    env0 = make_env(seed + 1000)
+    env0 = make_env(seed)
     q_policy = TabularQLearning(
         n_states=env0.num_states,
         n_actions=env0.n_actions
     )
 
     for ep in range(n_episodes):
-        env = make_env(seed + 1000 + ep)
+        env = make_env(seed + ep)
         rewards = run_episode_qlearning(env, q_policy)
         T = len(rewards)
         cum_avg = np.cumsum(rewards) / (np.arange(T) + 1)
