@@ -11,7 +11,7 @@ from obp.policy import (
 )
 
 from env_longterm import LongTermOBDEnv
-from policies import DiscountedLinUCB, TabularQLearning
+from policies import TabularQLearning
 
 
 def set_plot_style():
@@ -20,7 +20,7 @@ def set_plot_style():
 def run_episode_bandit(env, policy):
     """
     env: LongTermOBDEnv
-    policy: obp.policy.* 또는 DiscountedLinUCB
+    policy: obp.policy.*
     return: rewards (length <= env.horizon)
     """
     context, state_id = env.reset()
@@ -103,8 +103,7 @@ def evaluate_policies(
         "EpsGreedy": lambda: EpsilonGreedy(n_actions=n_actions, len_list=1, epsilon=0.1, random_state=seed),
         "BernoulliTS": lambda: BernoulliTS(n_actions=n_actions, len_list=1, random_state=seed),
         "LinUCB": lambda: LinUCB(dim=dim_aug, n_actions=n_actions, len_list=1, random_state=seed),
-        "LinTS": lambda: LinTS(dim=dim_aug, n_actions=n_actions, len_list=1, random_state=seed),
-        "dLinUCB": lambda: DiscountedLinUCB(dim=dim_aug, n_actions=n_actions, len_list=1, alpha=1.0, gamma=0.99),
+        "LinTS": lambda: LinTS(dim=dim_aug, n_actions=n_actions, len_list=1, random_state=seed)
     }
 
     # 결과 저장용
