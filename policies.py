@@ -1,7 +1,16 @@
 import numpy as np
 
+
 class TabularQLearning:
-    def __init__(self, n_states, n_actions, gamma=0.95, alpha=0.1, epsilon=0.1, seed=42):
+    def __init__(
+        self,
+        n_states,
+        n_actions,
+        gamma=0.95,
+        alpha=0.1,
+        epsilon=0.1,
+        seed=42,
+    ):
         self.n_states = n_states
         self.n_actions = n_actions
         self.gamma = gamma
@@ -14,12 +23,15 @@ class TabularQLearning:
 
     def select_action(self, state_id):
         if self.rng.rand() < self.epsilon:
-            return self.rng.randint(self.n_actions)
-        else:
-            return int(np.argmax(self.Q[state_id]))
+            return int(self.rng.randint(self.n_actions))
 
-    def update(self, state_id, action, reward, next_state_id):
-        best_next = np.max(self.Q[next_state_id])
-        td_target = reward + self.gamma * best_next
+        q = self.Q[state_id]
+        max_q = np.max(q)
+        candidates = np.flatnonzero(q == max_q)
+        return int(self.rng.choice(candidates))
+
+    def update(self, state_id, action, reward, next_state_id, done=False):
+        best_next = 0.0 if done else float(np.max(self.Q[next_state_id]))
+        td_target = float(reward) + self.gamma * best_next
         td_error = td_target - self.Q[state_id, action]
         self.Q[state_id, action] += self.alpha * td_error

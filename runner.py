@@ -71,7 +71,7 @@ def run_episode_qlearning(env, q_policy):
         next_context, next_state, r, done = env.step(a)
         rewards.append(r)
 
-        q_policy.update(state_id, a, r, next_state)
+        q_policy.update(state_id, a, r, next_state, done)
         state_id = next_state
 
         if done:
@@ -83,8 +83,8 @@ def run_episode_qlearning(env, q_policy):
 def evaluate_policies(
         feedback,
         horizon=2000,
-        n_episodes=5,
-        seed=20251212
+        n_episodes=20,
+        seed=20251213
 ):
     def make_env(run_seed):
         return LongTermOBDEnv(
@@ -102,7 +102,7 @@ def evaluate_policies(
         "Random": lambda: Random(n_actions=n_actions, len_list=1, random_state=seed),
         "EpsGreedy": lambda: EpsilonGreedy(n_actions=n_actions, len_list=1, epsilon=0.1, random_state=seed),
         "BernoulliTS": lambda: BernoulliTS(n_actions=n_actions, len_list=1, random_state=seed),
-        "LinUCB": lambda: LinUCB(dim=dim_aug, n_actions=n_actions, len_list=1, random_state=seed),
+        "LinUCB": lambda: LinUCB(dim=dim_aug, n_actions=n_actions, len_list=1, epsilon=0.1, random_state=seed),
         "LinTS": lambda: LinTS(dim=dim_aug, n_actions=n_actions, len_list=1, random_state=seed)
     }
 
@@ -140,7 +140,8 @@ def evaluate_policies(
     env0 = make_env(seed)
     q_policy = TabularQLearning(
         n_states=env0.num_states,
-        n_actions=env0.n_actions
+        n_actions=env0.n_actions,
+        epsilon=0.1,
     )
 
     for ep in range(n_episodes):

@@ -6,6 +6,7 @@ class LongTermOBDEnv:
     Long-term recommendation environment with
     - stochastic rewards (click noise)
     - latent user engagement (hidden state)
+    - churn as a tiny long-term risk signal
     """
 
     def __init__(
@@ -14,6 +15,9 @@ class LongTermOBDEnv:
         horizon=2000,
         seed=42,
         n_engagement_bins=5,
+        churn_base=0.0005,
+        churn_slope=0.02,
+        promo_churn_boost=0.002,
     ):
         # ----- logged bandit data -----
         self.feedback = feedback
@@ -21,15 +25,27 @@ class LongTermOBDEnv:
         self.n_rounds, self.context_dim = self.contexts.shape
         self.n_actions = feedback["n_actions"]
 
+        # [ADD] user_type 정보
+        self.user_type_id = feedback["user_type_id"]
+        self.n_user_types = int(feedback["n_user_types"])
+
         # ----- environment parameters -----
         self.horizon = horizon
         self.n_engagement_bins = n_engagement_bins
 
         self.rng = np.random.RandomState(seed)
 
-        # latent user parameters (user heterogeneity)
         self.w_init_engagement = self.rng.normal(0, 0.1, size=self.context_dim)
-        self.w_engagement_sensitivity = self.rng.normal(0, 0.1, size=self.context_dim)
+
+        self.churn_base = churn_base
+        self.churn_slope = churn_slope
+        self.promo_churn_boost = promo_churn_boost
+
+        # [NEW] engagement state per user_type (segment)
+        # init once; persists across steps/episodes unless you reset it explicitly
+        self.engagement_by_user_type = self.rng.beta(
+            a=1.5, b=2.5, size=self.n_user_types
+        ).astype(float)
 
         self.reset()
 
@@ -37,34 +53,36 @@ class LongTermOBDEnv:
     # Sampling helpers
     # =========================
     def _sample_context_index(self):
-        return self.rng.randint(self.n_rounds)
+        # sample any logged interaction row
+        return int(self.rng.randint(self.n_rounds))
 
     def _observe_context(self):
         return self.contexts[self.current_idx]
 
+    def _current_user_type(self):
+        return int(self.user_type_id[self.current_idx])
+
     # =========================
     # Latent state encoding
     # =========================
-    def _encode_state_id(self):
-        """Tabular Q-learning용 state id: engagement만 discretize."""
-        engagement_bin = int(self.user_engagement * self.n_engagement_bins)
+    def _encode_state_id(self, user_type, engagement):
+        engagement_bin = int(engagement * self.n_engagement_bins)
         engagement_bin = int(np.clip(engagement_bin, 0, self.n_engagement_bins - 1))
-        return engagement_bin
+        return user_type * self.n_engagement_bins + engagement_bin
 
     # =========================
     # Initialization
     # =========================
     def reset(self):
         self.t = 0
+
         self.current_idx = self._sample_context_index()
 
+        ut = self._current_user_type()
+        eng = float(self.engagement_by_user_type[ut])
+
         context = self._observe_context()
-
-        # initial user engagement inferred from context
-        raw = context @ self.w_init_engagement
-        self.user_engagement = float(1 / (1 + np.exp(-raw)))
-
-        return context, self._encode_state_id()
+        return context, self._encode_state_id(ut, eng)
 
     # =========================
     # Recommendation semantics
@@ -73,7 +91,7 @@ class LongTermOBDEnv:
     def _is_promotion_focused(action):
         """
         Promotion-focused recommendation:
-        - tends to maximize short-term clicks
+        - tends to maximize short-term clicks in some states
         - may reduce long-term user engagement (fatigue)
         """
         return (action % 2) == 0
@@ -84,19 +102,19 @@ class LongTermOBDEnv:
     @staticmethod
     def _base_click_probability(engagement, promotion_focused):
         """
-        Stationary base click probability (no market states).
-        - promotion_focused: 상대적으로 단기 클릭을 뽑기 쉬움
-        - engagement_focused: engagement가 높아질수록 클릭이 더 잘 나오는 구조
+        ✅ engagement 상태에 따라 '최적 action'이 바뀌는 구조.
+        - engagement 낮을 때: engagement_focused가 클릭도 더 잘 나옴 (회복 루트)
+        - engagement 높을 때: promotion_focused가 클릭이 더 잘 나옴 (수확 루트)
+        => state 기반 스위칭 정책이 필요하므로 Q-learning에 유리.
         """
         if promotion_focused:
-            # engagement가 낮을 때도 클릭을 어느 정도 뽑아내지만(프로모션/자극),
-            # engagement가 높아질수록 오히려 효율이 떨어지는 형태로 설계
-            base_p = 0.15 + 0.10 * (1.0 - engagement)
+            # e=0 -> 0.06, e=1 -> 0.34 (높아질수록 잘 먹힘)
+            p = 0.06 + 0.28 * engagement
         else:
-            # 장기 관계형 추천: engagement가 높을수록 클릭 확률이 커짐
-            base_p = 0.02 + 0.20 * engagement
+            # e=0 -> 0.22, e=1 -> 0.26 (낮을 때 회복용으로 유리)
+            p = 0.22 + 0.04 * engagement
 
-        return float(base_p)
+        return float(p)
 
     def _sample_reward(self, p):
         return int(self.rng.binomial(1, p))
@@ -105,23 +123,16 @@ class LongTermOBDEnv:
     # User engagement dynamics
     # =========================
     @staticmethod
-    def _update_user_engagement(engagement, promotion_focused, reward, sensitivity):
+    def _update_user_engagement(engagement, promotion_focused, reward):
         """
-        User engagement evolves based on:
-        - recommendation style
-        - observed reward
-        - user sensitivity to over-promotion
+        ✅ 단순하지만 long-term이 드러나는 dynamics
+        - promotion: 클릭을 얻어도 피로 누적 (engagement 감소)
+        - focused: 클릭이면 회복 크게, 노클릭이어도 소폭 회복/유지
         """
         if promotion_focused:
-            if reward:
-                engagement -= 0.10 + 0.25 * sensitivity
-            else:
-                engagement -= 0.20 + 0.30 * sensitivity
+            engagement -= 0.02 if reward else 0.05
         else:
-            if reward:
-                engagement += 0.20 + 0.25 * (1.0 - sensitivity)
-            else:
-                engagement -= 0.01 + 0.03 * sensitivity
+            engagement += 0.05 if reward else 0.02
 
         return float(np.clip(engagement, 0.0, 1.0))
 
@@ -131,36 +142,43 @@ class LongTermOBDEnv:
     def step(self, action):
         # 1) 관측 context + latent engagement 읽기
         context = self._observe_context()
-        engagement = self.user_engagement
+
+        ut = self._current_user_type()
+        engagement = float(self.engagement_by_user_type[ut])
 
         # 2) 추천 스타일 결정
         promotion_focused = self._is_promotion_focused(action)
 
         # 3) engagement & 추천 스타일 기반 클릭 확률 계산 (stationary)
         p = self._base_click_probability(engagement, promotion_focused)
-
-        # 4) 확률 clipping
         p = float(np.clip(p, 0.01, 0.80))
 
-        # 5) 확률적 보상 샘플링
+        # 4) 확률적 보상 샘플링 (클릭=1, 노클릭=0)
         reward = self._sample_reward(p)
 
-        # 6) 유저 민감도 추정 (context-dependent)
-        sensitivity = float(1 / (1 + np.exp(-(context @ self.w_engagement_sensitivity))))
+        # [KEY] update only this user_type's engagement
+        new_eng = self._update_user_engagement(engagement, promotion_focused, reward)
+        self.engagement_by_user_type[ut] = new_eng
 
-        # 7) engagement 업데이트
-        self.user_engagement = self._update_user_engagement(
-            engagement, promotion_focused, reward, sensitivity
-        )
+        # churn risk depends on this user's (updated) engagement
+        churn_p = self.churn_base
+        if new_eng < 0.15:
+            churn_p += self.churn_slope * (0.15 - new_eng)
+        if promotion_focused:
+            churn_p += self.promo_churn_boost
+        churn_p = float(np.clip(churn_p, 0.0, 0.05))
 
-        # 8) 다음 context 샘플링 + time
+        # advance time & sample next row (could be different user_type)
         self.current_idx = self._sample_context_index()
         self.t += 1
 
-        done = self.t >= self.horizon
-        next_context = self._observe_context()
+        done = (self.t >= self.horizon) or (self.rng.rand() < churn_p)
 
-        return next_context, self._encode_state_id(), reward, done
+        next_context = self._observe_context()
+        next_ut = self._current_user_type()
+        next_eng = float(self.engagement_by_user_type[next_ut])
+
+        return next_context, self._encode_state_id(next_ut, next_eng), reward, done
 
     # =========================
     # Properties
@@ -171,4 +189,4 @@ class LongTermOBDEnv:
 
     @property
     def num_states(self):
-        return self.n_engagement_bins
+        return self.n_user_types * self.n_engagement_bins
