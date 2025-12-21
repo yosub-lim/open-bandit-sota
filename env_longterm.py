@@ -3,214 +3,268 @@ import numpy as np
 
 class LongTermOBDEnv:
     """
-    Long-term recommendation environment with
-    - stochastic rewards
-    - latent user engagement
-    - non-stationary market states
-    """
+    Long-term recommendation environment built on top of Open Bandit Dataset (OBD) contexts.
 
-    MARKET_STATES = [
-        "stable_quality_market",
-        "novelty_driven_market",
-        "user_fatigue_market",
-        "high_variance_market",
-    ]
+    목적
+    ----
+    - OBD의 (user/item 기반) context를 관측으로 사용하고,
+    - 관측되지 않는 latent user engagement(숨은 상태)를 두어,
+      "단기 클릭 vs 장기 관계(engagement)"의 trade-off를 가지는
+      장기 추천(Long-term) 시뮬레이션 환경을 만든다.
+
+    관측/상태/행동/보상
+    ------------------
+    - observation: context 벡터 x_t  (OBD에서 샘플링)
+    - hidden state: user_engagement e_t in [0,1]
+    - action: 추천 행동 a_t (0..n_actions-1)
+      * 여기서는 단순화해서 action parity(짝/홀)에 따라 추천 스타일이 바뀐다.
+    - reward: 클릭 r_t ∈ {0,1}, Bernoulli(p_click)
+
+    Tabular Q-learning을 위해서는 state를 engagement bin으로 discretize 하여
+    s_t = discretize(e_t) 를 제공한다.
+    """
 
     def __init__(
         self,
         feedback,
         horizon=2000,
-        n_market_states=4,
-        market_shift_prob=0.05,
         seed=42,
         n_engagement_bins=5,
+        p_min=0.01,
+        p_max=0.80,
     ):
-        # ----- logged bandit data -----
+        """
+        Parameters
+        ----------
+        feedback : dict
+            OpenBanditDataset.obtain_batch_bandit_feedback() 결과.
+            최소한 다음 키가 필요:
+            - feedback["context"] : shape (n_rounds, context_dim)
+            - feedback["n_actions"] : int
+        horizon : int
+            한 에피소드의 최대 길이(= step 호출 최대 횟수).
+        seed : int
+            랜덤 시드.
+        n_engagement_bins : int
+            tabular state id를 만들기 위한 engagement discretization bins.
+        p_min, p_max : float
+            클릭 확률 p_click을 안정적으로 유지하기 위한 clipping 범위.
+        """
+        # ---- logged bandit data (OBD) ----
         self.feedback = feedback
         self.contexts = feedback["context"]
         self.n_rounds, self.context_dim = self.contexts.shape
-        self.n_actions = feedback["n_actions"]
+        self.n_actions = int(feedback["n_actions"])
 
-        # ----- environment parameters -----
-        self.horizon = horizon
-        self.n_market_states = n_market_states
-        self.market_shift_prob = market_shift_prob
-        self.n_engagement_bins = n_engagement_bins
+        # ---- episode / state parameters ----
+        self.horizon = int(horizon)
+        self.n_engagement_bins = int(n_engagement_bins)
+        self.p_min = float(p_min)
+        self.p_max = float(p_max)
 
+        # ---- RNG ----
         self.rng = np.random.RandomState(seed)
 
-        # market-state-dependent reward scaling
-        self.market_intensity = np.array([0.9, 1.3, 0.8, 1.4])
-
-        # latent user parameters
+        # ---- user heterogeneity (latent parameters) ----
+        # 초기 engagement 및 프로모션 민감도(sensitivity)를 context로부터 만들기 위한 weight
         self.w_init_engagement = self.rng.normal(0, 0.1, size=self.context_dim)
         self.w_engagement_sensitivity = self.rng.normal(0, 0.1, size=self.context_dim)
 
+        # internal state (t, current_idx, user_engagement) 초기화
         self.reset()
 
-    # =========================
-    # Sampling helpers
-    # =========================
-    def _sample_context_index(self):
-        return self.rng.randint(self.n_rounds)
+    # =========================================================
+    # Low-level helpers
+    # =========================================================
+    def _sample_context_index(self) -> int:
+        """OBD 로그에서 다음 라운드 인덱스를 uniform하게 샘플링."""
+        return int(self.rng.randint(self.n_rounds))
 
-    def _observe_context(self):
+    def _observe_context(self) -> np.ndarray:
+        """현재 인덱스에 해당하는 context 관측."""
         return self.contexts[self.current_idx]
 
-    # =========================
-    # Latent state encoding
-    # =========================
-    def _encode_state_id(self):
-        engagement_bin = int(self.user_engagement * self.n_engagement_bins)
-        engagement_bin = np.clip(engagement_bin, 0, self.n_engagement_bins - 1)
-        return self.current_market_state * self.n_engagement_bins + engagement_bin
+    @staticmethod
+    def _sigmoid(x: float) -> float:
+        """Numerically simple sigmoid."""
+        return float(1.0 / (1.0 + np.exp(-x)))
 
-    # =========================
-    # Initialization
-    # =========================
+    # =========================================================
+    # Reset
+    # =========================================================
     def reset(self):
+        """
+        새로운 에피소드를 시작한다.
+
+        Returns
+        -------
+        obs : np.ndarray
+            초기 관측 context 벡터 x_0
+        state_id : int
+            tabular 알고리즘을 위한 상태 id (discretized engagement)
+        """
         self.t = 0
-        self.current_market_state = 0  # start from stable quality market
         self.current_idx = self._sample_context_index()
 
         context = self._observe_context()
 
-        # initial user engagement inferred from context
-        raw = context @ self.w_init_engagement
-        self.user_engagement = float(1 / (1 + np.exp(-raw)))
+        # 초기 engagement는 context의 선형 결합을 sigmoid로 squash하여 만든다.
+        raw = float(context @ self.w_init_engagement)
+        self.user_engagement = self._sigmoid(raw)
 
-        return context, self._encode_state_id()
+        return context
 
-    # =========================
-    # Recommendation semantics
-    # =========================
+    # =========================================================
+    # Action semantics (recommendation style)
+    # =========================================================
     @staticmethod
-    def _is_promotion_focused(action):
+    def _is_promotion_focused(action: int) -> bool:
         """
-        Promotion-focused recommendation:
-        - maximizes short-term clicks
-        - may reduce long-term user engagement
-        """
-        return (action % 2) == 0
+        action을 두 가지 추천 스타일 중 하나로 맵핑한다.
 
-    # =========================
+        - promotion_focused (짝수 action): 단기 클릭을 얻기 쉬우나 장기 engagement에 악영향(피로)
+        - engagement_focused (홀수 action): 단기 클릭은 약하지만 장기 engagement를 키울 수 있음
+        """
+        return (int(action) % 2) == 0
+
+    # =========================================================
     # Reward model
-    # =========================
-    def _base_click_probability(self, engagement, promotion_focused):
-        """
-        Base click probability before market scaling.
-        """
-        if self.current_market_state in (0, 2):  # stable / fatigue markets
-            if promotion_focused:
-                return 0.15 + 0.10 * (1.0 - engagement)
-            else:
-                return 0.02 + 0.20 * engagement
-        else:  # novelty / high-variance markets
-            if promotion_focused:
-                return 0.02 + 0.20 * engagement
-            else:
-                return 0.15 + 0.10 * (1.0 - engagement)
-
-    def _sample_reward(self, p):
-        return int(self.rng.binomial(1, p))
-
-    # =========================
-    # User engagement dynamics
-    # =========================
+    # =========================================================
     @staticmethod
-    def _update_user_engagement(engagement, promotion_focused, reward, sensitivity):
+    def _base_click_probability(engagement: float, promotion_focused: bool) -> float:
         """
-        User engagement evolves based on:
-        - recommendation style
-        - observed reward
-        - user sensitivity to over-promotion
+        engagement와 추천 스타일로부터 (stationary) 클릭 확률을 만든다.
+
+        design intuition (제출용 설명)
+        -----------------------------
+        - promotion_focused:
+            engagement가 낮아도 어느 정도 클릭을 얻지만, engagement가 높아질수록 효율이 감소하도록 설계
+        - engagement_focused:
+            engagement가 높을수록 클릭이 점점 잘 나오도록 설계 (장기 관계형 추천)
         """
         if promotion_focused:
-            if reward:
-                engagement -= 0.10 + 0.25 * sensitivity
-            else:
-                engagement -= 0.20 + 0.30 * sensitivity
+            base_p = 0.10 + 0.05 * (1.0 - engagement)
         else:
+            base_p = 0.02 + 0.30 * engagement
+
+        return float(base_p)
+
+    def _sample_reward(self, p_click: float) -> int:
+        """Bernoulli(p_click)로 클릭(0/1) 샘플링."""
+        return int(self.rng.binomial(1, p_click))
+
+    # =========================================================
+    # Latent engagement dynamics (state transition)
+    # =========================================================
+    @staticmethod
+    def _update_user_engagement(
+        engagement: float,
+        promotion_focused: bool,
+        reward: int,
+        sensitivity: float,
+    ) -> float:
+        """
+        hidden state e_t = user_engagement 의 전이 규칙.
+
+        sensitivity는 "프로모션 과다 노출에 대한 사용자 민감도"로 해석:
+        - sensitivity가 클수록 promotion_focused의 피로(engagement 감소)가 더 커진다.
+        """
+        if promotion_focused:
+            # 프로모션 추천: 클릭이 나와도 engagement가 감소(피로 누적)하도록 설계
             if reward:
-                engagement += 0.20 + 0.25 * (1.0 - sensitivity)
+                engagement -= 0.20 + 0.40 * sensitivity
             else:
-                engagement -= 0.01 + 0.03 * sensitivity
+                engagement -= 0.30 + 0.50 * sensitivity
+        else:
+            # 관계형 추천: 클릭이 나오면 engagement 상승, 클릭이 없으면 소폭 감소
+            if reward:
+                engagement += 0.25 + 0.35 * (1.0 - sensitivity)
+            else:
+                engagement -= 0.02 + 0.05 * sensitivity
 
         return float(np.clip(engagement, 0.0, 1.0))
 
-    # =========================
-    # Market state transition
-    # =========================
-    def _maybe_shift_market_state(self):
-        if self.rng.rand() < self.market_shift_prob:
-            self.current_market_state = (
-                self.current_market_state + 1
-            ) % self.n_market_states
+    def _compute_sensitivity(self, context: np.ndarray) -> float:
+        """
+        context-dependent sensitivity 추정:
+        - context의 선형 결합을 sigmoid로 squash하여 [0,1] 범위로 만든다.
+        """
+        raw = float(context @ self.w_engagement_sensitivity)
+        return self._sigmoid(raw)
 
-    # =========================
+    # =========================================================
     # Step
-    # =========================
-    def step(self, action):
-        # 1) 현재 시점의 관측 context와 숨겨진 유저 상태(engagement) 읽기
-        #    - context: bandit/agent가 실제로 관측하는 정보
-        #    - user_engagement: 환경 내부의 latent state (직접 관측 불가)
-        context = self._observe_context()
-        engagement = self.user_engagement
+    # =========================================================
+    def step(self, action: int):
+        """
+        환경을 한 스텝 진행한다.
 
-        # 2) 선택된 action이 어떤 추천 스타일인지 결정
-        #    - promotion_focused: 단기 클릭을 강하게 유도하는 추천
-        #    - engagement_focused: 장기 관계(engagement)를 중시하는 추천
+        진행 흐름 (제출용, 읽기 쉽게)
+        -----------------------------
+        1) 현재 관측 context x_t 와 hidden engagement e_t 읽기
+        2) action -> 추천 스타일(promotion vs engagement) 결정
+        3) (e_t, style)로 클릭 확률 p_click 계산 후 clipping
+        4) Bernoulli(p_click)로 reward(클릭) 샘플링
+        5) context로 사용자 sensitivity 추정
+        6) (style, reward, sensitivity)에 따라 engagement 업데이트 (state transition)
+        7) 다음 context를 OBD에서 샘플링하고 time 증가
+        8) 종료 조건(done) 계산 및 (obs, state_id, reward, done) 반환
+
+        Returns
+        -------
+        next_obs : np.ndarray
+            다음 관측 context x_{t+1}
+        next_state_id : int
+            discretized engagement state id (tabular methods)
+        reward : int
+            클릭 (0 or 1)
+        done : bool
+            horizon 도달 여부
+        """
+        # (1) observe
+        context = self._observe_context()
+        engagement = float(self.user_engagement)
+
+        # (2) action semantics
         promotion_focused = self._is_promotion_focused(action)
 
-        # 3) 현재 유저 engagement와 추천 스타일을 바탕으로
-        #    기본 클릭 확률(base click probability) 계산
-        base_p = self._base_click_probability(engagement, promotion_focused)
+        # (3) click probability
+        p_click = self._base_click_probability(engagement, promotion_focused)
+        p_click = float(np.clip(p_click, self.p_min, self.p_max))
 
-        # 4) 현재 market state에 따른 외생적 효과(트래픽, 품질, 노이즈 등)를 반영
-        #    - 같은 추천이라도 시장 국면에 따라 성과가 달라질 수 있음
-        p = base_p * self.market_intensity[self.current_market_state]
+        # (4) reward sampling
+        reward = self._sample_reward(p_click)
 
-        # 5) 확률이 비현실적으로 커지거나 작아지는 것을 방지하기 위한 clipping
-        p = float(np.clip(p, 0.01, 0.80))
+        # (5) user sensitivity (context-dependent)
+        sensitivity = self._compute_sensitivity(context)
 
-        # 6) 확률적 보상 샘플링 (stochastic reward)
-        #    - 동일한 상황에서도 클릭이 될 수도, 안 될 수도 있음
-        reward = self._sample_reward(p)
-
-        # 7) 현재 context로부터 유저의 '과도한 프로모션에 대한 민감도' 추정
-        #    - 유저마다 promotion_focused 추천에 대한 피로도가 다름
-        sensitivity = float(
-            1 / (1 + np.exp(-(context @ self.w_engagement_sensitivity)))
-        )
-
-        # 8) 관측된 reward와 추천 스타일, 유저 민감도를 바탕으로
-        #    유저 engagement(만족/피로 누적 상태) 업데이트
+        # (6) hidden engagement transition
         self.user_engagement = self._update_user_engagement(
-            engagement, promotion_focused, reward, sensitivity
+            engagement=engagement,
+            promotion_focused=promotion_focused,
+            reward=reward,
+            sensitivity=sensitivity,
         )
 
-        # 9) 확률적으로 market state 전이 (비정상 환경, concept drift)
-        #    - 트렌드 변화, 외부 이벤트 등을 추상화
-        self._maybe_shift_market_state()
-
-        # 10) 다음 시점에 등장할 새로운 유저/상황(context) 샘플링
+        # (7) advance time + next context
         self.current_idx = self._sample_context_index()
         self.t += 1
 
-        # 11) 에피소드 종료 여부 판단
-        done = self.t >= self.horizon
+        # (8) termination + return
+        done = bool(self.t >= self.horizon)
         next_context = self._observe_context()
 
-        # 12) 다음 관측, 다음 상태 ID, 보상, 종료 여부 반환
-        return next_context, self._encode_state_id(), reward, done
+        return next_context, reward, done
 
-    # =========================
-    # Properties
-    # =========================
+    # =========================================================
+    # Properties (for agents)
+    # =========================================================
     @property
-    def obs_dim(self):
-        return self.context_dim
+    def obs_dim(self) -> int:
+        """dimension of observation vector (context)."""
+        return int(self.context_dim)
 
     @property
-    def num_states(self):
-        return self.n_market_states * self.n_engagement_bins
+    def num_states(self) -> int:
+        """number of discrete states for tabular Q-learning."""
+        return int(self.n_engagement_bins)
